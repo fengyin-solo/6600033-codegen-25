@@ -106,6 +106,20 @@ export const SCENARIOS: MCScenario[] = [
   { id: 'gambler', name: '赌徒破产', description: '不利赌局下资金耗尽概率估算', params: { p: 0.45, bankroll: 50, goal: 100 }, category: '概率' }
 ]
 
+export type TeachingPhase = 'intro' | 'sampling' | 'convergence' | 'conclusion'
+
+export interface TeachingStep {
+  phase: TeachingPhase
+  stepIndex: number
+  totalSteps: number
+  description: string
+  formula?: string
+  samples: number[]
+  samplePoints?: { x: number; y: number; inside: boolean }[]
+  currentEstimate: number
+  convergencePoints: [number, number][]
+}
+
 export const useMCStore = defineStore('mc', () => {
   const currentScenario = ref<MCScenario>(SCENARIOS[0])
   const iterations = ref(1000)
@@ -113,10 +127,311 @@ export const useMCStore = defineStore('mc', () => {
   const testResult = ref<HypTestResult | null>(null)
   const isRunning = ref(false)
 
+  const isTeachingMode = ref(false)
+  const teachingPhase = ref<TeachingPhase>('intro')
+  const teachingStepIndex = ref(0)
+  const teachingTotalSteps = ref(0)
+  const isAutoPlaying = ref(false)
+  const autoPlaySpeed = ref(1)
+  let autoPlayTimer: number | null = null
+  let fullResult: MCResult | null = null
+  let piSamplePoints: { x: number; y: number; inside: boolean }[] = []
+
   function runSimulation() {
     isRunning.value = true
     setTimeout(() => { result.value = runMC(currentScenario.value, iterations.value); isRunning.value = false }, 10)
   }
+
+  function enterTeachingMode() {
+    isTeachingMode.value = true
+    teachingPhase.value = 'intro'
+    teachingStepIndex.value = 0
+    teachingTotalSteps.value = 1
+    isAutoPlaying.value = false
+    result.value = null
+    fullResult = runMC(currentScenario.value, Math.max(iterations.value, 500))
+    if (currentScenario.value.id === 'pi') {
+      piSamplePoints = generatePiSamplePoints(fullResult.iterations)
+    }
+    updateTeachingStep()
+  }
+
+  function exitTeachingMode() {
+    isTeachingMode.value = false
+    isAutoPlaying.value = false
+    if (autoPlayTimer) { clearInterval(autoPlayTimer); autoPlayTimer = null }
+    result.value = fullResult
+    teachingPhase.value = 'intro'
+    teachingStepIndex.value = 0
+  }
+
+  function generatePiSamplePoints(n: number) {
+    const points: { x: number; y: number; inside: boolean }[] = []
+    for (let i = 0; i < n; i++) {
+      const x = Math.random() * 2 - 1, y = Math.random() * 2 - 1
+      points.push({ x, y, inside: x * x + y * y <= 1 })
+    }
+    return points
+  }
+
+  function getPhaseSteps(phase: TeachingPhase): number {
+    const baseSteps = Math.min(Math.floor(iterations.value / 10), 50)
+    switch (phase) {
+      case 'intro': return 1
+      case 'sampling': return 20
+      case 'convergence': return 30
+      case 'conclusion': return 1
+      default: return 1
+    }
+  }
+
+  function getTotalSteps(): number {
+    return getPhaseSteps('intro') + getPhaseSteps('sampling') + getPhaseSteps('convergence') + getPhaseSteps('conclusion')
+  }
+
+  function getPhaseFromStep(globalStep: number): { phase: TeachingPhase; localStep: number } {
+    const introSteps = getPhaseSteps('intro')
+    const samplingSteps = getPhaseSteps('sampling')
+    const convergenceSteps = getPhaseSteps('convergence')
+    if (globalStep < introSteps) return { phase: 'intro', localStep: globalStep }
+    if (globalStep < introSteps + samplingSteps) return { phase: 'sampling', localStep: globalStep - introSteps }
+    if (globalStep < introSteps + samplingSteps + convergenceSteps) return { phase: 'convergence', localStep: globalStep - introSteps - samplingSteps }
+    return { phase: 'conclusion', localStep: globalStep - introSteps - samplingSteps - convergenceSteps }
+  }
+
+  function nextStep() {
+    const total = getTotalSteps()
+    if (teachingStepIndex.value < total - 1) {
+      teachingStepIndex.value++
+      updateTeachingStep()
+    } else {
+      stopAutoPlay()
+    }
+  }
+
+  function prevStep() {
+    if (teachingStepIndex.value > 0) {
+      teachingStepIndex.value--
+      updateTeachingStep()
+    }
+  }
+
+  function goToStep(step: number) {
+    const total = getTotalSteps()
+    teachingStepIndex.value = Math.max(0, Math.min(total - 1, step))
+    updateTeachingStep()
+  }
+
+  function resetTeaching() {
+    teachingStepIndex.value = 0
+    updateTeachingStep()
+    stopAutoPlay()
+  }
+
+  function startAutoPlay() {
+    if (isAutoPlaying.value) return
+    isAutoPlaying.value = true
+    autoPlayTimer = window.setInterval(() => {
+      const total = getTotalSteps()
+      if (teachingStepIndex.value >= total - 1) { stopAutoPlay() }
+      else { nextStep() }
+    }, 800 / autoPlaySpeed.value)
+  }
+
+  function stopAutoPlay() {
+    isAutoPlaying.value = false
+    if (autoPlayTimer) { clearInterval(autoPlayTimer); autoPlayTimer = null }
+  }
+
+  function toggleAutoPlay() {
+    if (isAutoPlaying.value) stopAutoPlay()
+    else startAutoPlay()
+  }
+
+  function setAutoPlaySpeed(speed: number) {
+    autoPlaySpeed.value = speed
+    if (isAutoPlaying.value && autoPlayTimer) {
+      clearInterval(autoPlayTimer)
+      autoPlayTimer = window.setInterval(() => {
+        const total = getTotalSteps()
+        if (teachingStepIndex.value >= total - 1) { stopAutoPlay() }
+        else { nextStep() }
+      }, 800 / speed)
+    }
+  }
+
+  function getStepDescription(phase: TeachingPhase, localStep: number, totalLocalSteps: number): string {
+    const s = currentScenario.value
+    switch (phase) {
+      case 'intro':
+        return `蒙特卡洛模拟（${s.name}）：通过大量随机采样来估算目标值。点击"下一步"开始演示。`
+      case 'sampling':
+        const sampleNum = localStep + 1
+        if (s.id === 'pi') {
+          return `第 ${sampleNum} 次抽样：在 [-1, 1]×[-1, 1] 正方形内随机投点 (x, y)，判断是否落在单位圆内。`
+        }
+        if (s.id === 'option') {
+          return `第 ${sampleNum} 次抽样：生成一条股票价格路径，计算期权到期收益。`
+        }
+        if (s.id === 'brownian') {
+          return `第 ${sampleNum} 步：布朗运动粒子移动一个随机步长。`
+        }
+        if (s.id === 'random_walk') {
+          return `第 ${sampleNum} 步：随机游走，50% 概率 +1，50% 概率 -1。`
+        }
+        if (s.id === 'diffusion') {
+          return `第 ${sampleNum} 步：二维扩散粒子在 x 和 y 方向各移动一个随机步长。`
+        }
+        if (s.id === 'gambler') {
+          return `第 ${sampleNum} 次模拟：赌徒开始一局赌局，观察最终破产还是达成目标。`
+        }
+        return `第 ${sampleNum} 次抽样。`
+      case 'convergence':
+        const pct = Math.round(((localStep + 1) / totalLocalSteps) * 100)
+        return `收敛过程（${pct}%）：随着样本量增加，估算值逐渐接近真实值/稳定值，体现大数定律。`
+      case 'conclusion':
+        return `结论：基于 ${fullResult?.iterations || 0} 次抽样，最终估算值已趋于稳定。蒙特卡洛方法的核心思想——用频率近似概率。`
+      default:
+        return ''
+    }
+  }
+
+  function getFormula(phase: TeachingPhase): string | undefined {
+    const s = currentScenario.value
+    if (phase === 'intro') {
+      if (s.id === 'pi') return 'π ≈ 4 × (圆内点数 / 总点数)'
+      if (s.id === 'option') return 'C = e^(-rT) × E[max(S_T - K, 0)]'
+      if (s.id === 'brownian') return 'dX_t = μdt + σdW_t'
+      if (s.id === 'random_walk') return 'S_n = S_0 + Σ X_i,  X_i ~ Uniform{ -1, +1 }'
+      if (s.id === 'diffusion') return '<r²> = 4Dt'
+      if (s.id === 'gambler') return 'P(破产) ≈ 破产次数 / 总模拟次数'
+    }
+    if (phase === 'convergence') {
+      if (s.id === 'pi') return '当 n → ∞，4 × (inside / n) → π （依概率收敛）'
+      if (s.id === 'option') return '当 n → ∞，样本均值 → 期权真实价格'
+      return '当 n → ∞，频率 → 概率（大数定律）'
+    }
+    return undefined
+  }
+
+  function updateTeachingStep() {
+    const { phase, localStep } = getPhaseFromStep(teachingStepIndex.value)
+    teachingPhase.value = phase
+    const totalLocalSteps = getPhaseSteps(phase)
+    teachingTotalSteps.value = getTotalSteps()
+
+    if (!fullResult) return
+
+    let samples: number[] = []
+    let samplePoints: { x: number; y: number; inside: boolean }[] | undefined
+    let currentEstimate = 0
+    let convergencePoints: [number, number][] = []
+
+    const totalSamples = fullResult.samples.length
+
+    if (phase === 'intro') {
+      samples = []
+      currentEstimate = 0
+      convergencePoints = []
+    } else if (phase === 'sampling') {
+      const samplingSteps = getPhaseSteps('sampling')
+      const samplesPerStep = Math.max(1, Math.floor(totalSamples / (samplingSteps * 5)))
+      const count = Math.min(totalSamples, (localStep + 1) * samplesPerStep)
+      samples = fullResult.samples.slice(0, count)
+      if (currentScenario.value.id === 'pi' && piSamplePoints.length > 0) {
+        samplePoints = piSamplePoints.slice(0, count)
+      }
+      currentEstimate = calculateEstimate(samples)
+      convergencePoints = computeConvergencePoints(samples, 20)
+    } else if (phase === 'convergence') {
+      const convergenceSteps = getPhaseSteps('convergence')
+      const progress = (localStep + 1) / convergenceSteps
+      const count = Math.floor(totalSamples * progress)
+      samples = fullResult.samples.slice(0, count)
+      currentEstimate = calculateEstimate(samples)
+      convergencePoints = computeConvergencePoints(samples, 100)
+    } else if (phase === 'conclusion') {
+      samples = fullResult.samples
+      currentEstimate = fullResult.estimate
+      convergencePoints = fullResult.convergence.slice(0, 200).map((v, i): [number, number] => [i, v])
+    }
+
+    const stepData: TeachingStep = {
+      phase,
+      stepIndex: teachingStepIndex.value,
+      totalSteps: getTotalSteps(),
+      description: getStepDescription(phase, localStep, totalLocalSteps),
+      formula: getFormula(phase),
+      samples,
+      samplePoints,
+      currentEstimate,
+      convergencePoints
+    }
+
+    teachingStep.value = stepData
+    result.value = { ...fullResult, samples, convergence: convergencePoints.map(p => p[1]) } as MCResult
+  }
+
+  function calculateEstimate(samples: number[]): number {
+    if (samples.length === 0) return 0
+    const s = currentScenario.value
+    if (s.id === 'pi') {
+      const inside = samples.filter(x => x === 1).length
+      return (inside / samples.length) * 4
+    }
+    if (s.id === 'option') {
+      const { r = 0.05, T = 1 } = s.params
+      const avg = samples.reduce((a, b) => a + b, 0) / samples.length
+      return avg * Math.exp(-r * T)
+    }
+    if (s.id === 'brownian' || s.id === 'random_walk') {
+      return samples[samples.length - 1]
+    }
+    if (s.id === 'diffusion') {
+      return samples[samples.length - 1]
+    }
+    if (s.id === 'gambler') {
+      const ruinCount = samples.filter(x => x === 0).length
+      return ruinCount / samples.length
+    }
+    return 0
+  }
+
+  function computeConvergencePoints(samples: number[], maxPoints: number): [number, number][] {
+    if (samples.length === 0) return []
+    const points: [number, number][] = []
+    const step = Math.max(1, Math.floor(samples.length / maxPoints))
+    for (let i = 0; i < samples.length; i += step) {
+      const subset = samples.slice(0, i + 1)
+      points.push([i, calculateEstimate(subset)])
+    }
+    return points
+  }
+
+  const teachingStep = ref<TeachingStep>({
+    phase: 'intro',
+    stepIndex: 0,
+    totalSteps: 0,
+    description: '',
+    samples: [],
+    currentEstimate: 0,
+    convergencePoints: []
+  })
+
+  const teachingProgress = computed(() => {
+    const total = getTotalSteps()
+    return total > 0 ? ((teachingStepIndex.value + 1) / total) * 100 : 0
+  })
+
+  const phaseLabel = computed(() => {
+    switch (teachingPhase.value) {
+      case 'intro': return '引言'
+      case 'sampling': return '抽样过程'
+      case 'convergence': return '收敛过程'
+      case 'conclusion': return '结论形成'
+      default: return ''
+    }
+  })
 
   function runTest(g1: number[], g2: number[]) {
     const n1 = g1.length, n2 = g2.length
@@ -131,16 +446,27 @@ export const useMCStore = defineStore('mc', () => {
     testResult.value = { testType: 'Welch T检验', statistic: Math.round(t * 1000) / 1000, pValue: Math.round(pValue * 10000) / 10000, significant: pValue < 0.05, alpha: 0.05, df }
   }
 
-  function setScenario(s: MCScenario) { currentScenario.value = s; result.value = null }
+  function setScenario(s: MCScenario) {
+    currentScenario.value = s
+    result.value = null
+    if (isTeachingMode.value) {
+      stopAutoPlay()
+      enterTeachingMode()
+    }
+  }
 
   const convergenceData = computed(() => {
     if (!result.value) return [] as [number, number][]
+    if (isTeachingMode.value && teachingStep.value.convergencePoints.length > 0) {
+      return teachingStep.value.convergencePoints.map(([i, v]) => [i, Math.round(v * 100000) / 100000] as [number, number])
+    }
     return result.value.convergence.slice(0, 200).map((v, i): [number, number] => [i, Math.round(v * 100000) / 100000])
   })
 
   const histogramData = computed(() => {
     if (!result.value) return { xAxis: [] as number[], data: [] as number[] }
     const s = result.value.samples.slice(0, 1000)
+    if (s.length === 0) return { xAxis: [], data: [] }
     const mn = Math.min(...s), mx = Math.max(...s)
     const bins = 20, bs = (mx - mn) / bins || 1
     const counts = new Array(bins).fill(0)
@@ -148,5 +474,35 @@ export const useMCStore = defineStore('mc', () => {
     return { xAxis: Array.from({ length: bins }, (_, i) => Math.round((mn + i * bs) * 100) / 100), data: counts }
   })
 
-  return { currentScenario, iterations, result, testResult, isRunning, convergenceData, histogramData, runSimulation, runTest, setScenario }
+  return {
+    currentScenario,
+    iterations,
+    result,
+    testResult,
+    isRunning,
+    convergenceData,
+    histogramData,
+    isTeachingMode,
+    teachingPhase,
+    teachingStepIndex,
+    teachingTotalSteps,
+    teachingStep,
+    teachingProgress,
+    phaseLabel,
+    isAutoPlaying,
+    autoPlaySpeed,
+    runSimulation,
+    runTest,
+    setScenario,
+    enterTeachingMode,
+    exitTeachingMode,
+    nextStep,
+    prevStep,
+    goToStep,
+    resetTeaching,
+    startAutoPlay,
+    stopAutoPlay,
+    toggleAutoPlay,
+    setAutoPlaySpeed
+  }
 })
